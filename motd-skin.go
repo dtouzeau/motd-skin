@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 )
 
+const version = "1.1.0"
+
 type Config struct {
 	HeaderColor       string   `json:"header_color"`
 	LabelColor        string   `json:"label_color"`
@@ -137,7 +139,13 @@ func main() {
 	listSkins := flag.Bool("list-skins", false, "List available skins")
 	width := flag.Int("width", 0, "Override display width")
 	install := flag.Bool("install", false, "Install as MOTD and add cron job (requires root)")
+	CMDversion := flag.Bool("version", false, "Get version")
 	flag.Parse()
+
+	if *CMDversion {
+		fmt.Println("motd-skin version", version)
+		return
+	}
 
 	if *install {
 		if err := installSplash(*skinName, *configFile); err != nil {
@@ -145,8 +153,9 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("Splash installed successfully!")
-		fmt.Println("- MOTD file: /etc/motd")
+		fmt.Println("- MOTD file: /etc/motd, /run/motd.dynamic")
 		fmt.Println("- Cron job: every 20 minutes")
+		fmt.Println("- -- You should restart the OpenSSH daemon to apply the changes --")
 		return
 	}
 
@@ -250,7 +259,6 @@ func displaySplash(cfg *Config) {
 			}
 		}
 	}
-
 	// Proxmox information
 	if cfg.ShowProxmox {
 		pveInfo := getProxmoxInfo()
@@ -494,12 +502,13 @@ func getProxmoxInfo() map[string]string {
 		strings.Contains(strings.ToLower(string(product)), "qemu") ||
 		strings.Contains(strings.ToLower(string(product)), "proxmox")
 
+	// Only continue if running on QEMU/Proxmox
 	if !isQemu {
-		if _, err := os.Stat("/etc/pve"); os.IsNotExist(err) {
-			qemuGa := FindProgram("qemu-ga")
-			if qemuGa != "" {
-				return info
-			}
+		// Check for Proxmox host or qemu-guest-agent
+		_, pveErr := os.Stat("/etc/pve")
+		qemuGa := FindProgram("qemu-ga")
+		if pveErr != nil && qemuGa == "" {
+			return info // Not Proxmox/QEMU
 		}
 	}
 
@@ -588,14 +597,83 @@ func installSplash(skin, configFile string) error {
 	os.Stdout = oldStdout
 	_, _ = motdBuf.ReadFrom(r)
 
+	// Write MOTD files (both locations for compatibility)
 	if err := os.WriteFile("/etc/motd", motdBuf.Bytes(), 0644); err != nil {
 		return fmt.Errorf("write /etc/motd: %w", err)
 	}
-	cronLine := fmt.Sprintf("*/20 * * * * root %s > /etc/motd 2>&1\n", cmdArgs)
-	cronFile := "/etc/cron.d/splash-motd"
+
+	err = os.WriteFile("/run/motd.dynamic", motdBuf.Bytes(), 0644)
+	if err != nil {
+		fmt.Printf("Warning: unable to write /run/motd.dynamic: %v\n", err)
+	}
+
+	cronLine := fmt.Sprintf("*/20 * * * * root %s > /etc/motd 2>&1 && %s > /run/motd.dynamic 2>&1\n", cmdArgs, cmdArgs)
+	cronFile := "/etc/cron.d/motd-skin"
 
 	if err := os.WriteFile(cronFile, []byte(cronLine), 0644); err != nil {
 		return fmt.Errorf("write cron file: %w", err)
+	}
+
+	// Enable PrintMotd in sshd_config if sshd exists
+	if sshdPath := FindProgram("sshd"); sshdPath != "" {
+		if err := enableSSHMotd(); err != nil {
+			fmt.Printf("Warning: could not enable PrintMotd: %v\n", err)
+		}
+	}
+
+	return nil
+}
+
+func enableSSHMotd() error {
+	sshdConfig := "/etc/ssh/sshd_config"
+
+	data, err := os.ReadFile(sshdConfig)
+	if err != nil {
+		return err
+	}
+
+	content := string(data)
+	modified := false
+
+	// Replace PrintMotd no with PrintMotd yes
+	if strings.Contains(content, "PrintMotd") {
+		newContent := regexp.MustCompile(`(?m)^#?\s*PrintMotd\s+no`).ReplaceAllString(content, "PrintMotd yes")
+		if newContent != content {
+			content = newContent
+			modified = true
+		}
+	}
+
+	if modified {
+		if err := os.WriteFile(sshdConfig, []byte(content), 0644); err != nil {
+			return err
+		}
+		fmt.Println("- Updated /etc/ssh/sshd_config: PrintMotd yes")
+
+		// Reload sshd config
+		systemctl := FindProgram("systemctl")
+		pkill := FindProgram("pkill")
+
+		reloaded := false
+		if systemctl != "" {
+			cmd := exec.Command(systemctl, "reload", "sshd")
+			if err := cmd.Run(); err != nil {
+				cmd = exec.Command(systemctl, "reload", "ssh")
+				if err := cmd.Run(); err == nil {
+					reloaded = true
+				}
+			} else {
+				reloaded = true
+			}
+		}
+
+		if !reloaded && pkill != "" {
+			cmd := exec.Command(pkill, "-HUP", "sshd")
+			if err := cmd.Run(); err != nil {
+				return fmt.Errorf("reload sshd: %w", err)
+			}
+		}
+		fmt.Println("- Reloaded SSH service")
 	}
 
 	return nil
